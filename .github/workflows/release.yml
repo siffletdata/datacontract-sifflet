@@ -1,0 +1,76 @@
+name: Publish to PyPI
+
+on:
+  # Publish when a version tag is pushed, e.g. `git tag v0.2.0 && git push origin v0.2.0`.
+  # The package version comes from this tag via uv-dynamic-versioning.
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # Tests and build run third-party code (dependencies, build backend), so this job
+  # never gets the OIDC token that can publish to PyPI.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # uv-dynamic-versioning reads the version from git tags, which a shallow clone omits.
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: |
+          uv sync --group dev
+          uv run pytest
+      - name: Build
+        run: uv build --no-sources
+      - name: Check the version matches the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          expected="${TAG#v}"
+          ls dist/
+          if [ ! -f "dist/datacontract_sifflet-${expected}-py3-none-any.whl" ]; then
+            echo "::error::Built version does not match tag ${TAG} (expected ${expected})"
+            exit 1
+          fi
+      - name: Smoke test the wheel
+        run: uv run --isolated --no-project --with dist/*.whl datacontract-sifflet --help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Only this job can publish: it runs no project code, it just uploads the files built above.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Must match the environment configured in the PyPI trusted publisher.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/datacontract-sifflet/
+    permissions:
+      # Required for PyPI trusted publishing (OIDC); no API token is stored.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          # No checkout here, so there is no lockfile to key a cache on.
+          enable-cache: false
+      - name: Publish
+        run: uv publish
